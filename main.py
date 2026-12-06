@@ -19,7 +19,7 @@ TOKEN = clean_token(os.environ.get("TELEGRAM_BOT_TOKEN"))
 CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
 SHOP_URL = "https://fortnite-api.com/v2/shop?language=ru"
 HEADERS = {"User-Agent": "Mozilla/5.0 (fortnite-shop-bot)"}
-PAUSE = 4  # секунд между альбомами, чтобы Telegram не ограничил отправку
+PAUSE = 1.2  # пауза между сообщениями, чтобы Telegram не ограничил отправку
 
 
 def get_json(url):
@@ -87,6 +87,14 @@ def entry_price(e):
     return e.get("finalPrice", e.get("regularPrice", "?"))
 
 
+def num(x):
+    return x if isinstance(x, (int, float)) else 0
+
+
+def fmt(n):
+    return f"{int(n):,}".replace(",", " ")
+
+
 def entry_caption(e, name):
     """Подпись под картинкой. У наборов — полная цена (и цена со скидкой)."""
     final = e.get("finalPrice")
@@ -100,17 +108,64 @@ def entry_caption(e, name):
     return f"{name} — {entry_price(e)} В-баксов"
 
 
-def send_album(group):
-    media = [
-        {"type": "photo", "media": img, "caption": cap[:1000]}
-        for img, cap in group
-    ]
-    if tg("sendMediaGroup", media=json.dumps(media, ensure_ascii=False)):
-        return
-    # если альбом не прошёл (битая ссылка) — шлём по одной
-    for img, cap in group:
-        tg("sendPhoto", photo=img, caption=cap[:1000])
-        time.sleep(1.5)
+BLACK_BG = {"emote"}  # категории, которые нужно класть на чёрный фон
+
+
+def black_background(url):
+    """Скачивает картинку и кладёт её на чёрный фон. None, если не получилось."""
+    try:
+        from io import BytesIO
+
+        from PIL import Image
+
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            im = Image.open(BytesIO(r.read())).convert("RGBA")
+        im.thumbnail((1280, 1280))
+        bg = Image.new("RGB", im.size, (0, 0, 0))
+        bg.paste(im, mask=im.split()[3])
+        out = BytesIO()
+        bg.save(out, "JPEG", quality=92)
+        return out.getvalue()
+    except Exception as ex:
+        print("Не удалось сделать чёрный фон:", ex)
+        return None
+
+
+def send_photo_file(data, cap):
+    try:
+        import requests
+    except Exception:
+        return False
+    url = f"https://api.telegram.org/bot{TOKEN}/sendPhoto"
+    for _ in range(3):
+        r = requests.post(
+            url,
+            data={"chat_id": CHAT_ID, "caption": cap[:1000]},
+            files={"photo": ("item.jpg", data, "image/jpeg")},
+            timeout=60,
+        )
+        if r.status_code == 429:
+            time.sleep(r.json().get("parameters", {}).get("retry_after", 10) + 1)
+            continue
+        if r.status_code != 200:
+            print("TELEGRAM ERROR", r.status_code, r.text[:300])
+        return r.status_code == 200
+    return False
+
+
+def send_photo(img, cap, black=False):
+    """Каждая картинка отправляется отдельно, чтобы цена была видна сразу."""
+    if black:
+        data = black_background(img)
+        if data and send_photo_file(data, cap):
+            return
+    if not tg("sendPhoto", photo=img, caption=cap[:1000]):
+        send_text_plain(cap)
+
+
+def send_text_plain(text):
+    tg("sendMessage", text=text)
 
 
 def send_text(text):
@@ -192,8 +247,12 @@ def main():
     groups = {}  # код -> {"title", "icon", "items": [...]}
     seen = set()
 
-    def add(code, title, icon, set_name, name, caption, img):
-        g = groups.setdefault(code, {"title": title, "icon": icon, "items": []})
+    def add(code, title, icon, set_name, name, caption, img, price=0):
+        g = groups.setdefault(
+            code, {"title": title, "icon": icon, "items": [], "total": 0, "count": 0}
+        )
+        g["total"] += price  # цену считаем всегда, даже если картинка повторилась
+        g["count"] += 1
         if img and img in seen:
             return
         if img:
@@ -205,7 +264,7 @@ def main():
         if not e.get("bundle") and len(brs) > 1:
             # несколько предметов в одной покупке: показываем каждый отдельно
             total = entry_price(e)
-            for it in brs:
+            for n, it in enumerate(brs):
                 code, title, icon = item_category(it)
                 im = it.get("images") or {}
                 img = first(im.get("featured"), im.get("icon"), entry_image(e))
@@ -215,11 +274,15 @@ def main():
                     f"{name}\n🛍 Продаётся вместе с другими ({len(brs)} шт.), "
                     f"цена за все: {total} В-баксов"
                 )
-                add(code, title, icon, st, name, caption, img)
+                # цена покупки идёт в итог один раз (на первый предмет)
+                add(code, title, icon, st, name, caption, img, num(total) if n == 0 else 0)
             continue
         code, title, icon = entry_category(e)
         name = entry_name(e)
-        add(code, title, icon, entry_set(e), name, entry_caption(e, name), entry_image(e))
+        add(
+            code, title, icon, entry_set(e), name,
+            entry_caption(e, name), entry_image(e), num(entry_price(e)),
+        )
 
     send_text(f"🛒 Магазин Fortnite: {len(entries)} предметов")
 
@@ -228,14 +291,29 @@ def main():
         items = sorted(g["items"], key=lambda x: (x[0], x[1]))
         send_text(f"{g['icon']} {g['title']} ({len(items)})")
         photos = [(img, cap) for _, name, cap, img in items if img]
-        for i in range(0, len(photos), 10):
-            send_album(photos[i : i + 10])
+        for img, cap in photos:
+            send_photo(img, cap, black=code in BLACK_BG)
             time.sleep(PAUSE)
         no_image = [
             "• " + cap.replace("\n", " · ") for _, name, cap, img in items if not img
         ]
         if no_image:
             send_text("Без картинки:\n" + "\n".join(no_image)[:3800])
+        send_text(
+            f"💰 {g['title']}: {g['count']} шт., "
+            f"цена всех вместе — {fmt(g['total'])} В-баксов"
+        )
+
+    order = sorted(groups, key=lambda c: CAT_ORDER.get(c, 99))
+    lines = [
+        f"{groups[c]['icon']} {groups[c]['title']}: {fmt(groups[c]['total'])}"
+        for c in order
+    ]
+    grand = sum(groups[c]["total"] for c in order)
+    send_text(
+        "📊 Итого по группам (В-баксы):\n" + "\n".join(lines)
+        + f"\n\n🛒 Весь магазин: {fmt(grand)} В-баксов"
+    )
 
 
 if __name__ == "__main__":
