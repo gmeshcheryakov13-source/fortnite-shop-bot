@@ -19,7 +19,10 @@ def post(method, data):
         return json.loads(response.read())
 
 def main():
-    request = urllib.request.Request(API)
+   request = urllib.request.Request(
+    url,
+    headers={"User-Agent": "Mozilla/5.0"}
+)
     with urllib.request.urlopen(request, timeout=30) as response:
         shop = json.loads(response.read())["data"]
 
