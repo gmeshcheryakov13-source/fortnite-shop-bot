@@ -87,6 +87,19 @@ def entry_price(e):
     return e.get("finalPrice", e.get("regularPrice", "?"))
 
 
+def entry_caption(e, name):
+    """Подпись под картинкой. У наборов — полная цена (и цена со скидкой)."""
+    final = e.get("finalPrice")
+    regular = e.get("regularPrice")
+    if e.get("bundle"):
+        full = regular if regular is not None else final
+        text = f"{name}\n💰 Полная цена: {full} В-баксов"
+        if final is not None and regular is not None and final != regular:
+            text += f"\n🔥 Сейчас: {final} В-баксов"
+        return text
+    return f"{name} — {entry_price(e)} В-баксов"
+
+
 def send_album(group):
     media = [
         {"type": "photo", "media": img, "caption": cap[:1000]}
@@ -104,6 +117,71 @@ def send_text(text):
     tg("sendMessage", text=text)
 
 
+# порядок категорий в сообщении: (код типа, название, значок)
+CATEGORIES = [
+    ("bundle", "Наборы", "🎁"),
+    ("outfit", "Костюмы", "🧑\u200d🎤"),
+    ("backpack", "Рюкзаки", "🎒"),
+    ("pet", "Питомцы", "🐾"),
+    ("pickaxe", "Кирки", "⛏️"),
+    ("glider", "Дельтапланы", "🪂"),
+    ("emote", "Эмоции", "💃"),
+    ("wrap", "Обёртки", "🎨"),
+    ("contrail", "Следы", "✨"),
+    ("loadingscreen", "Загрузочные экраны", "🖼️"),
+    ("music", "Музыка в лобби", "🎵"),
+    ("track", "Треки", "🎶"),
+    ("car", "Машины", "🚗"),
+    ("instrument", "Инструменты", "🎸"),
+    ("lego", "LEGO", "🧱"),
+    ("other", "Прочее", "📦"),
+]
+CAT_INFO = {code: (title, icon) for code, title, icon in CATEGORIES}
+CAT_ORDER = {code: i for i, (code, _, _) in enumerate(CATEGORIES)}
+
+
+PET_TYPES = {"pet", "petcarrier", "sidekick"}
+
+
+def item_category(item):
+    t = item.get("type") or {}
+    code = t.get("value") or "other"
+    if code in PET_TYPES:
+        code = "pet"
+    if code not in CAT_INFO:
+        return code, t.get("displayValue") or code.capitalize(), "📦"
+    title, icon = CAT_INFO[code]
+    return code, title, icon
+
+
+def entry_category(e):
+    """Возвращает (код категории, название, значок)."""
+    if e.get("bundle"):
+        code = "bundle"
+    elif e.get("brItems"):
+        return item_category(e["brItems"][0])
+    elif e.get("tracks"):
+        code = "track"
+    elif e.get("cars"):
+        code = "car"
+    elif e.get("instruments"):
+        code = "instrument"
+    elif e.get("legoKits"):
+        code = "lego"
+    else:
+        code = "other"
+    title, icon = CAT_INFO[code]
+    return code, title, icon
+
+
+def entry_set(e):
+    """Название серии (например, комплект), чтобы предметы серии шли рядом."""
+    if e.get("brItems"):
+        st = (e["brItems"][0].get("set") or {})
+        return st.get("value") or st.get("text") or ""
+    return ""
+
+
 def main():
     data = get_json(SHOP_URL)["data"]
     entries = data.get("entries", [])
@@ -111,29 +189,53 @@ def main():
         send_text("Магазин Fortnite сегодня пуст или API вернул другой формат.")
         return
 
-    photos, no_image, seen = [], [], set()
-    for e in entries:
-        name, price = entry_name(e), entry_price(e)
-        img = entry_image(e)
-        if img and img not in seen:
+    groups = {}  # код -> {"title", "icon", "items": [...]}
+    seen = set()
+
+    def add(code, title, icon, set_name, name, caption, img):
+        g = groups.setdefault(code, {"title": title, "icon": icon, "items": []})
+        if img and img in seen:
+            return
+        if img:
             seen.add(img)
-            photos.append((img, f"{name} — {price} В-баксов"))
-        elif not img:
-            no_image.append(f"• {name} — {price} В-баксов")
+        g["items"].append((set_name, name, caption, img))
+
+    for e in entries:
+        brs = e.get("brItems") or []
+        if not e.get("bundle") and len(brs) > 1:
+            # несколько предметов в одной покупке: показываем каждый отдельно
+            total = entry_price(e)
+            for it in brs:
+                code, title, icon = item_category(it)
+                im = it.get("images") or {}
+                img = first(im.get("featured"), im.get("icon"), entry_image(e))
+                name = it.get("name") or "Предмет"
+                st = (it.get("set") or {}).get("value") or ""
+                caption = (
+                    f"{name}\n🛍 Продаётся вместе с другими ({len(brs)} шт.), "
+                    f"цена за все: {total} В-баксов"
+                )
+                add(code, title, icon, st, name, caption, img)
+            continue
+        code, title, icon = entry_category(e)
+        name = entry_name(e)
+        add(code, title, icon, entry_set(e), name, entry_caption(e, name), entry_image(e))
 
     send_text(f"🛒 Магазин Fortnite: {len(entries)} предметов")
-    for i in range(0, len(photos), 10):
-        send_album(photos[i : i + 10])
-        time.sleep(PAUSE)
 
-    if no_image:
-        chunk = "Без картинки:\n"
-        for line in no_image:
-            if len(chunk) + len(line) > 3500:
-                send_text(chunk)
-                chunk = ""
-            chunk += line + "\n"
-        send_text(chunk)
+    for code in sorted(groups, key=lambda c: CAT_ORDER.get(c, 99)):
+        g = groups[code]
+        items = sorted(g["items"], key=lambda x: (x[0], x[1]))
+        send_text(f"{g['icon']} {g['title']} ({len(items)})")
+        photos = [(img, cap) for _, name, cap, img in items if img]
+        for i in range(0, len(photos), 10):
+            send_album(photos[i : i + 10])
+            time.sleep(PAUSE)
+        no_image = [
+            "• " + cap.replace("\n", " · ") for _, name, cap, img in items if not img
+        ]
+        if no_image:
+            send_text("Без картинки:\n" + "\n".join(no_image)[:3800])
 
 
 if __name__ == "__main__":
