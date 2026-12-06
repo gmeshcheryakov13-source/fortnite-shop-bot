@@ -23,16 +23,23 @@ PAUSE = 1.2  # пауза между сообщениями, чтобы Telegram
 
 
 def get_json(url):
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)
+    for attempt in range(1, 5):
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except (urllib.error.URLError, OSError) as ex:
+            print(f"Сбой сети при загрузке магазина ({ex}), попытка {attempt}/4")
+            if attempt == 4:
+                raise
+            time.sleep(3 * attempt)
 
 
 def tg(method, **params):
     """Вызов Telegram API. Возвращает True/False, при 429 ждёт и повторяет."""
     url = f"https://api.telegram.org/bot{TOKEN}/{method}"
     body = urllib.parse.urlencode({"chat_id": CHAT_ID, **params}).encode()
-    for _ in range(3):
+    for attempt in range(1, 5):
         try:
             with urllib.request.urlopen(url, data=body, timeout=60) as r:
                 r.read()
@@ -49,6 +56,9 @@ def tg(method, **params):
                 continue
             print("TELEGRAM ERROR", e.code, text[:300])
             return False
+        except (urllib.error.URLError, OSError) as ex:
+            print(f"Сбой сети ({ex}), попытка {attempt}/4")
+            time.sleep(3 * attempt)
     return False
 
 
@@ -138,13 +148,18 @@ def send_photo_file(data, cap):
     except Exception:
         return False
     url = f"https://api.telegram.org/bot{TOKEN}/sendPhoto"
-    for _ in range(3):
-        r = requests.post(
-            url,
-            data={"chat_id": CHAT_ID, "caption": cap[:1000]},
-            files={"photo": ("item.jpg", data, "image/jpeg")},
-            timeout=60,
-        )
+    for attempt in range(1, 5):
+        try:
+            r = requests.post(
+                url,
+                data={"chat_id": CHAT_ID, "caption": cap[:1000]},
+                files={"photo": ("item.jpg", data, "image/jpeg")},
+                timeout=60,
+            )
+        except Exception as ex:
+            print(f"Сбой сети ({ex}), попытка {attempt}/4")
+            time.sleep(3 * attempt)
+            continue
         if r.status_code == 429:
             time.sleep(r.json().get("parameters", {}).get("retry_after", 10) + 1)
             continue
@@ -292,7 +307,10 @@ def main():
         send_text(f"{g['icon']} {g['title']} ({len(items)})")
         photos = [(img, cap) for _, name, cap, img in items if img]
         for img, cap in photos:
-            send_photo(img, cap, black=code in BLACK_BG)
+            try:
+                send_photo(img, cap, black=code in BLACK_BG)
+            except Exception as ex:
+                print("Пропускаю предмет из-за ошибки:", cap[:40], ex)
             time.sleep(PAUSE)
         no_image = [
             "• " + cap.replace("\n", " · ") for _, name, cap, img in items if not img
