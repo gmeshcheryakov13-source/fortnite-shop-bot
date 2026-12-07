@@ -1,9 +1,9 @@
 import json
 import os
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
+from io import BytesIO
+
+import requests
 
 
 def clean_token(raw):
@@ -19,181 +19,22 @@ TOKEN = clean_token(os.environ.get("TELEGRAM_BOT_TOKEN"))
 CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
 SHOP_URL = "https://fortnite-api.com/v2/shop?language=ru"
 HEADERS = {"User-Agent": "Mozilla/5.0 (fortnite-shop-bot)"}
-PAUSE = 1.2  # пауза между сообщениями, чтобы Telegram не ограничил отправку
+STATE_FILE = "seen.json"  # что уже присылали (хранится в репозитории)
+SEND_ALL = (os.environ.get("SEND_ALL") or "").strip().lower() == "true"
+PAUSE = 3  # пауза между альбомами, секунд
+BLACK_BG = {"emote"}  # эти категории кладём на чёрный фон
 
+try:
+    # сколько рублей стоит 1 В-бакс; если не задано, рубли не показываем
+    RATE = float((os.environ.get("RUB_PER_VBUCK") or "0").replace(",", "."))
+except ValueError:
+    RATE = 0.0
 
-def get_json(url):
-    for attempt in range(1, 5):
-        try:
-            req = urllib.request.Request(url, headers=HEADERS)
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return json.load(r)
-        except (urllib.error.URLError, OSError) as ex:
-            print(f"Сбой сети при загрузке магазина ({ex}), попытка {attempt}/4")
-            if attempt == 4:
-                raise
-            time.sleep(3 * attempt)
+print(
+    "DIAG: токен длина=%d, есть ':'=%s, chat_id длина=%d, курс=%s"
+    % (len(TOKEN), ":" in TOKEN, len(CHAT_ID), RATE or "не задан")
+)
 
-
-def tg(method, **params):
-    """Вызов Telegram API. Возвращает True/False, при 429 ждёт и повторяет."""
-    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
-    body = urllib.parse.urlencode({"chat_id": CHAT_ID, **params}).encode()
-    for attempt in range(1, 5):
-        try:
-            with urllib.request.urlopen(url, data=body, timeout=60) as r:
-                r.read()
-            return True
-        except urllib.error.HTTPError as e:
-            text = e.read().decode("utf-8", "replace")
-            if e.code == 429:
-                try:
-                    wait = json.loads(text)["parameters"]["retry_after"]
-                except Exception:
-                    wait = 10
-                print(f"Telegram просит подождать {wait} с")
-                time.sleep(wait + 1)
-                continue
-            print("TELEGRAM ERROR", e.code, text[:300])
-            return False
-        except (urllib.error.URLError, OSError) as ex:
-            print(f"Сбой сети ({ex}), попытка {attempt}/4")
-            time.sleep(3 * attempt)
-    return False
-
-
-def first(*vals):
-    for v in vals:
-        if v:
-            return v
-    return None
-
-
-def entry_image(e):
-    """Ищет лучшую картинку предмета в разных форматах ответа API."""
-    nda = e.get("newDisplayAsset") or {}
-    render = (nda.get("renderImages") or [{}])[0].get("image")
-    bundle = (e.get("bundle") or {}).get("image")
-    br = (e.get("brItems") or [{}])[0].get("images") or {}
-    track = (e.get("tracks") or [{}])[0].get("albumArt")
-    car = ((e.get("cars") or [{}])[0].get("images") or {}).get("large")
-    instr = ((e.get("instruments") or [{}])[0].get("images") or {}).get("large")
-    return first(render, bundle, br.get("featured"), br.get("icon"), track, car, instr)
-
-
-def entry_name(e):
-    if e.get("bundle"):
-        return e["bundle"].get("name") or "Набор"
-    for key in ("brItems", "tracks", "cars", "instruments"):
-        items = e.get(key) or []
-        names = [i.get("name") or i.get("title") for i in items]
-        names = [n for n in names if n]
-        if names:
-            return ", ".join(names[:3])
-    return e.get("devName") or "Предмет"
-
-
-def entry_price(e):
-    return e.get("finalPrice", e.get("regularPrice", "?"))
-
-
-def num(x):
-    return x if isinstance(x, (int, float)) else 0
-
-
-def fmt(n):
-    return f"{int(n):,}".replace(",", " ")
-
-
-def entry_caption(e, name):
-    """Подпись под картинкой. У наборов — полная цена (и цена со скидкой)."""
-    final = e.get("finalPrice")
-    regular = e.get("regularPrice")
-    if e.get("bundle"):
-        full = regular if regular is not None else final
-        text = f"{name}\n💰 Полная цена: {full} В-баксов"
-        if final is not None and regular is not None and final != regular:
-            text += f"\n🔥 Сейчас: {final} В-баксов"
-        return text
-    return f"{name} — {entry_price(e)} В-баксов"
-
-
-BLACK_BG = {"emote"}  # категории, которые нужно класть на чёрный фон
-
-
-def black_background(url):
-    """Скачивает картинку и кладёт её на чёрный фон. None, если не получилось."""
-    try:
-        from io import BytesIO
-
-        from PIL import Image
-
-        req = urllib.request.Request(url, headers=HEADERS)
-        with urllib.request.urlopen(req, timeout=30) as r:
-            im = Image.open(BytesIO(r.read())).convert("RGBA")
-        im.thumbnail((1280, 1280))
-        bg = Image.new("RGB", im.size, (0, 0, 0))
-        bg.paste(im, mask=im.split()[3])
-        out = BytesIO()
-        bg.save(out, "JPEG", quality=92)
-        return out.getvalue()
-    except Exception as ex:
-        print("Не удалось сделать чёрный фон:", ex)
-        return None
-
-
-def send_photo_file(data, cap):
-    try:
-        import requests
-    except Exception:
-        return False
-    url = f"https://api.telegram.org/bot{TOKEN}/sendPhoto"
-    for attempt in range(1, 5):
-        try:
-            r = requests.post(
-                url,
-                data={"chat_id": CHAT_ID, "caption": cap[:1000]},
-                files={"photo": ("item.jpg", data, "image/jpeg")},
-                timeout=60,
-            )
-        except Exception as ex:
-            print(f"Сбой сети ({ex}), попытка {attempt}/4")
-            time.sleep(3 * attempt)
-            continue
-        if r.status_code == 429:
-            time.sleep(r.json().get("parameters", {}).get("retry_after", 10) + 1)
-            continue
-        if r.status_code != 200:
-            print("TELEGRAM ERROR", r.status_code, r.text[:300])
-        return r.status_code == 200
-    return False
-
-
-def send_photo(img, cap, black=False):
-    """Каждая картинка отправляется отдельно, чтобы цена была видна сразу."""
-    if black:
-        data = black_background(img)
-        if data and send_photo_file(data, cap):
-            return
-    if not tg("sendPhoto", photo=img, caption=cap[:1000]):
-        send_text_plain(cap)
-
-
-def send_text_plain(text):
-    tg("sendMessage", text=text)
-
-
-def make_tag(title):
-    """Хэштег из названия раздела: «Загрузочные экраны» -> #Загрузочные_экраны."""
-    t = "".join(ch if ch.isalnum() else "_" for ch in title.replace("ё", "е").replace("Ё", "Е"))
-    return "#" + "_".join(p for p in t.split("_") if p)
-
-
-def send_text(text):
-    tg("sendMessage", text=text)
-
-
-# порядок категорий в сообщении: (код типа, название, значок)
 CATEGORIES = [
     ("bundle", "Наборы", "🎁"),
     ("outfit", "Костюмы", "🧑\u200d🎤"),
@@ -212,11 +53,151 @@ CATEGORIES = [
     ("lego", "LEGO", "🧱"),
     ("other", "Прочее", "📦"),
 ]
-CAT_INFO = {code: (title, icon) for code, title, icon in CATEGORIES}
-CAT_ORDER = {code: i for i, (code, _, _) in enumerate(CATEGORIES)}
-
-
+CAT_INFO = {c: (t, i) for c, t, i in CATEGORIES}
+CAT_ORDER = {c: n for n, (c, _, _) in enumerate(CATEGORIES)}
 PET_TYPES = {"pet", "petcarrier", "sidekick"}
+
+
+# ---------- Сеть ----------
+
+def get_json(url):
+    for attempt in range(1, 5):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=30)
+            r.raise_for_status()
+            return r.json()
+        except Exception as ex:
+            print(f"Сбой при загрузке магазина ({ex}), попытка {attempt}/4")
+            if attempt == 4:
+                raise
+            time.sleep(3 * attempt)
+
+
+def tg(method, params=None, files=None):
+    """Вызов Telegram. Возвращает результат или None. Повторяет при обрывах и 429."""
+    params = dict(params or {}, chat_id=CHAT_ID)
+    for attempt in range(1, 5):
+        try:
+            if files:
+                form = {
+                    k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v)
+                    for k, v in params.items()
+                }
+                r = requests.post(
+                    f"https://api.telegram.org/bot{TOKEN}/{method}",
+                    data=form, files=files, timeout=90,
+                )
+            else:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{TOKEN}/{method}", json=params, timeout=90
+                )
+        except requests.RequestException as ex:
+            print(f"Сбой сети ({ex}), попытка {attempt}/4")
+            time.sleep(3 * attempt)
+            continue
+        try:
+            j = r.json()
+        except ValueError:
+            j = {}
+        if r.status_code == 429:
+            wait = j.get("parameters", {}).get("retry_after", 10)
+            print(f"Telegram просит подождать {wait} с")
+            time.sleep(wait + 1)
+            continue
+        if r.status_code != 200 or not j.get("ok"):
+            print("TELEGRAM ERROR", method, r.status_code, str(j)[:300])
+            return None
+        return j.get("result") or True
+    return None
+
+
+def send_text(text):
+    return tg("sendMessage", {"text": text[:4000]}) is not None
+
+
+_bg_cache = {}
+
+
+def black_background(url):
+    """Картинка на чёрном фоне (JPEG-байты) или None."""
+    if url in _bg_cache:
+        return _bg_cache[url]
+    try:
+        from PIL import Image
+
+        r = requests.get(url, headers=HEADERS, timeout=30)
+        r.raise_for_status()
+        im = Image.open(BytesIO(r.content)).convert("RGBA")
+        im.thumbnail((1280, 1280))
+        bg = Image.new("RGB", im.size, (0, 0, 0))
+        bg.paste(im, mask=im.split()[3])
+        out = BytesIO()
+        bg.save(out, "JPEG", quality=92)
+        data = out.getvalue()
+    except Exception as ex:
+        print("Не удалось сделать чёрный фон:", ex)
+        data = None
+    _bg_cache[url] = data
+    return data
+
+
+# ---------- Разбор магазина ----------
+
+def first(*vals):
+    for v in vals:
+        if v:
+            return v
+    return None
+
+
+def num(x):
+    return x if isinstance(x, (int, float)) else 0
+
+
+def fmt(n):
+    return f"{int(n):,}".replace(",", " ")
+
+
+def rub(n):
+    """« (≈ 1 230 ₽)» если задан курс."""
+    if RATE and isinstance(n, (int, float)):
+        return f" (≈ {fmt(round(n * RATE))} ₽)"
+    return ""
+
+
+def make_tag(title):
+    t = "".join(
+        ch if ch.isalnum() else "_" for ch in title.replace("ё", "е").replace("Ё", "Е")
+    )
+    return "#" + "_".join(p for p in t.split("_") if p)
+
+
+def entry_image(e):
+    nda = e.get("newDisplayAsset") or {}
+    render = (nda.get("renderImages") or [{}])[0].get("image")
+    bundle = (e.get("bundle") or {}).get("image")
+    br = (e.get("brItems") or [{}])[0].get("images") or {}
+    track = (e.get("tracks") or [{}])[0].get("albumArt")
+    car = ((e.get("cars") or [{}])[0].get("images") or {}).get("large")
+    instr = ((e.get("instruments") or [{}])[0].get("images") or {}).get("large")
+    return first(render, bundle, br.get("featured"), br.get("icon"), track, car, instr)
+
+
+def entry_name(e):
+    if e.get("bundle"):
+        return e["bundle"].get("name") or "Набор"
+    for key in ("brItems", "tracks", "cars", "instruments"):
+        names = [i.get("name") or i.get("title") for i in (e.get(key) or [])]
+        names = [n for n in names if n]
+        if names:
+            return ", ".join(names[:3])
+    return e.get("devName") or "Предмет"
+
+
+def entry_key(e):
+    """Уникальный ключ предмета. Цена входит в ключ: скидка = «новое»."""
+    base = e.get("offerId") or e.get("devName") or entry_name(e)
+    return f"{base}|{e.get('finalPrice')}"
 
 
 def item_category(item):
@@ -231,7 +212,6 @@ def item_category(item):
 
 
 def entry_category(e):
-    """Возвращает (код категории, название, значок)."""
     if e.get("bundle"):
         code = "bundle"
     elif e.get("brItems"):
@@ -251,98 +231,206 @@ def entry_category(e):
 
 
 def entry_set(e):
-    """Название серии (например, комплект), чтобы предметы серии шли рядом."""
     if e.get("brItems"):
-        st = (e["brItems"][0].get("set") or {})
+        st = e["brItems"][0].get("set") or {}
         return st.get("value") or st.get("text") or ""
     return ""
 
 
-def main():
-    data = get_json(SHOP_URL)["data"]
-    entries = data.get("entries", [])
-    if not entries:
-        send_text("Магазин Fortnite сегодня пуст или API вернул другой формат.")
-        return
+def texts(e, name):
+    """(подпись под фото, строка для списка). Со скидкой показываем обе цены."""
+    final, regular = e.get("finalPrice"), e.get("regularPrice")
+    discount = (
+        isinstance(final, (int, float))
+        and isinstance(regular, (int, float))
+        and final < regular
+    )
+    if e.get("bundle"):
+        full = regular if regular is not None else final
+        cap = f"{name}\n💰 Полная цена: {full} В-баксов{rub(full)}"
+        line = f"{name} — {full} В-баксов{rub(full)}"
+        if discount:
+            cap += f"\n🔥 Сейчас: {final} В-баксов{rub(final)}"
+            line += f" → сейчас {final}{rub(final)} 🔥"
+        return cap, line
+    price = final if final is not None else regular
+    if price is None:
+        price = "?"
+    if discount:
+        return (
+            f"{name}\n🔥 Скидка! Было {regular}, сейчас {final} В-баксов{rub(final)}",
+            f"{name} — было {regular}, сейчас {final}{rub(final)} 🔥",
+        )
+    return f"{name}\n💰 {price} В-баксов{rub(price)}", f"{name} — {price} В-баксов{rub(price)}"
 
-    groups = {}  # код -> {"title", "icon", "items": [...]}
-    seen = set()
 
-    def add(code, title, icon, set_name, name, caption, img, price=0):
+def build_groups(entries):
+    groups = {}
+
+    def add(code, title, icon, set_name, name, cap, line, img, price, key):
         g = groups.setdefault(
             code, {"title": title, "icon": icon, "items": [], "total": 0, "count": 0}
         )
-        g["total"] += price  # цену считаем всегда, даже если картинка повторилась
+        g["total"] += price
         g["count"] += 1
-        if img and img in seen:
-            return
-        if img:
-            seen.add(img)
-        g["items"].append((set_name, name, caption, img))
+        g["items"].append(
+            {
+                "set": set_name, "name": name, "cap": cap, "line": line,
+                "img": img, "key": key, "black": code in BLACK_BG,
+            }
+        )
 
     for e in entries:
+        key = entry_key(e)
         brs = e.get("brItems") or []
+        price = e.get("finalPrice", e.get("regularPrice", "?"))
         if not e.get("bundle") and len(brs) > 1:
-            # несколько предметов в одной покупке: показываем каждый отдельно
-            total = entry_price(e)
+            # несколько предметов в одной покупке: каждый отдельно, цена за все
             for n, it in enumerate(brs):
                 code, title, icon = item_category(it)
                 im = it.get("images") or {}
                 img = first(im.get("featured"), im.get("icon"), entry_image(e))
                 name = it.get("name") or "Предмет"
-                st = (it.get("set") or {}).get("value") or ""
-                caption = (
-                    f"{name}\n🛍 Продаётся вместе с другими ({len(brs)} шт.), "
-                    f"цена за все: {total} В-баксов"
+                note = f"вместе с другими ({len(brs)} шт.), цена за все: {price} В-баксов{rub(price)}"
+                add(
+                    code, title, icon, (it.get("set") or {}).get("value") or "", name,
+                    f"{name}\n🛍 Продаётся {note}", f"{name} — {note}", img,
+                    num(price) if n == 0 else 0, key,
                 )
-                # цена покупки идёт в итог один раз (на первый предмет)
-                add(code, title, icon, st, name, caption, img, num(total) if n == 0 else 0)
             continue
         code, title, icon = entry_category(e)
         name = entry_name(e)
-        add(
-            code, title, icon, entry_set(e), name,
-            entry_caption(e, name), entry_image(e), num(entry_price(e)),
-        )
+        cap, line = texts(e, name)
+        add(code, title, icon, entry_set(e), name, cap, line, entry_image(e), num(price), key)
 
-    send_text(f"🛒 Магазин Fortnite: {len(entries)} предметов")
+    for g in groups.values():
+        g["items"].sort(key=lambda x: (x["set"], x["name"]))
+    return groups
 
+
+# ---------- Что уже присылали ----------
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return set(json.load(f).get("keys", []))
+    except (OSError, ValueError):
+        return None  # первый запуск
+
+
+def save_state(keys):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump({"keys": sorted(keys)}, f, ensure_ascii=False, indent=0)
+
+
+# ---------- Отправка ----------
+
+def send_one_photo(it, tag):
+    cap = (it["cap"] + f"\n{tag}")[:1000]
+    data = black_background(it["img"]) if it["black"] else None
+    if data:
+        ok = tg("sendPhoto", {"caption": cap}, files={"photo": ("item.jpg", data, "image/jpeg")})
+    else:
+        ok = tg("sendPhoto", {"photo": it["img"], "caption": cap})
+    if ok is None:  # картинка не открылась: хотя бы текст
+        return send_text(cap)
+    return True
+
+
+def send_album(items, tag):
+    """До 10 фото одним альбомом, а под ним список цен по номерам."""
+    ok = False
+    if len(items) == 1:
+        ok = send_one_photo(items[0], tag)
+    else:
+        media, files = [], {}
+        for n, it in enumerate(items):
+            m = {"type": "photo", "caption": (it["cap"] + f"\n{tag}")[:1000]}
+            data = black_background(it["img"]) if it["black"] else None
+            if data:
+                files[f"f{n}"] = (f"{n}.jpg", data, "image/jpeg")
+                m["media"] = f"attach://f{n}"
+            else:
+                m["media"] = it["img"]
+            media.append(m)
+        if tg("sendMediaGroup", {"media": media}, files or None) is not None:
+            ok = True
+        else:  # альбом не прошёл (битая ссылка): по одному
+            ok = all([send_one_photo(it, tag) for it in items])
+            time.sleep(1)
+    lines = [f"{n}. {it['line']}" for n, it in enumerate(items, 1)]
+    send_text("💰 Цены по порядку фото:\n" + "\n".join(lines) + f"\n{tag}")
+    return ok
+
+
+def main():
+    entries = get_json(SHOP_URL)["data"].get("entries", [])
+    if not entries:
+        send_text("Магазин Fortnite сегодня пуст или API вернул другой формат.")
+        return
+
+    state = load_state()
+    current = {entry_key(e) for e in entries}
+    first_run = state is None or SEND_ALL
+    new_entries = entries if first_run else [e for e in entries if entry_key(e) not in state]
+    kept = (state or set()) & current  # то, что ещё в магазине и уже присылали
+
+    if not new_entries:
+        print("Нового в магазине нет")
+        save_state(kept)
+        return
+
+    groups = build_groups(new_entries)
     order = sorted(groups, key=lambda c: CAT_ORDER.get(c, 99))
+    sent_keys = set()
+    send_text(
+        f"🛒 Магазин Fortnite: {len(new_entries)} предметов"
+        if first_run
+        else f"🆕 Новое в магазине Fortnite: {len(new_entries)}"
+    )
+
     for code in order:
         g = groups[code]
-        tag = make_tag(g["title"])  # хэштег раздела: по нему работает навигация
-        items = sorted(g["items"], key=lambda x: (x[0], x[1]))
+        tag = make_tag(g["title"])
+        items = g["items"]
         send_text(f"{g['icon']} {g['title']} ({len(items)}) {tag}")
-        photos = [(img, cap + f"\n{tag}") for _, name, cap, img in items if img]
-        for img, cap in photos:
+
+        with_img = [it for it in items if it["img"]]
+        for i in range(0, len(with_img), 10):
+            chunk = with_img[i : i + 10]
             try:
-                send_photo(img, cap, black=code in BLACK_BG)
+                if send_album(chunk, tag):
+                    sent_keys.update(it["key"] for it in chunk)
             except Exception as ex:
-                print("Пропускаю предмет из-за ошибки:", cap[:40], ex)
+                print("Пропускаю альбом из-за ошибки:", ex)
             time.sleep(PAUSE)
-        no_image = [
-            "• " + cap.replace("\n", " · ") for _, name, cap, img in items if not img
-        ]
-        if no_image:
-            send_text(f"Без картинки {tag}:\n" + "\n".join(no_image)[:3800])
+
+        no_img = [it for it in items if not it["img"]]
+        if no_img:
+            text = "Без картинки:\n" + "\n".join("• " + it["line"] for it in no_img)
+            if send_text(text + f"\n{tag}"):
+                sent_keys.update(it["key"] for it in no_img)
+
         send_text(
-            f"💰 {g['title']}: {g['count']} шт., "
-            f"цена всех вместе — {fmt(g['total'])} В-баксов {tag}"
+            f"💰 {g['title']}: {g['count']} шт., цена всех вместе — "
+            f"{fmt(g['total'])} В-баксов{rub(g['total'])} {tag}"
         )
 
-    # Меню в самом конце: открываешь чат и сразу видишь его внизу.
-    # Нажатие на хэштег показывает только этот раздел.
+    # меню в конце: нажатие на хэштег показывает только этот раздел
     grand = sum(groups[c]["total"] for c in order)
     lines = [
-        f"{groups[c]['icon']} {make_tag(groups[c]['title'])} — "
-        f"{groups[c]['count']} шт., {fmt(groups[c]['total'])} В-баксов"
+        f"{groups[c]['icon']} {make_tag(groups[c]['title'])} — {groups[c]['count']} шт., "
+        f"{fmt(groups[c]['total'])} В-баксов{rub(groups[c]['total'])}"
         for c in order
     ]
     send_text(
         "🧭 МЕНЮ. Нажми на раздел, чтобы увидеть только его:\n\n"
         + "\n".join(lines)
-        + f"\n\n🛒 Весь магазин: {fmt(grand)} В-баксов"
+        + f"\n\n🛒 Всего: {fmt(grand)} В-баксов{rub(grand)}"
     )
+
+    # запоминаем только то, что реально отправилось; остальное уйдёт в следующий раз
+    save_state(kept | sent_keys)
 
 
 if __name__ == "__main__":
