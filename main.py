@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
 import requests
@@ -194,10 +195,29 @@ def entry_name(e):
     return e.get("devName") or "Предмет"
 
 
+def base_of(e):
+    """Постоянный id предмета (без цены)."""
+    return e.get("offerId") or e.get("devName") or entry_name(e)
+
+
 def entry_key(e):
-    """Уникальный ключ предмета. Цена входит в ключ: скидка = «новое»."""
-    base = e.get("offerId") or e.get("devName") or entry_name(e)
-    return f"{base}|{e.get('finalPrice')}"
+    """Ключ предмета. Цена входит в ключ: скидка = «новое»."""
+    return f"{base_of(e)}|{e.get('finalPrice')}"
+
+
+MSK = timezone(timedelta(hours=3))
+
+
+def out_info(e):
+    """(добавка к подписи, добавка к строке списка): когда предмет уйдёт из магазина."""
+    raw = e.get("outDate")
+    if not raw:
+        return "", ""
+    try:
+        d = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(MSK)
+    except ValueError:
+        return "", ""
+    return f"\n⏳ Уйдёт: {d:%d.%m в %H:%M} МСК", f" · до {d:%d.%m}"
 
 
 def item_category(item):
@@ -237,7 +257,7 @@ def entry_set(e):
     return ""
 
 
-def texts(e, name):
+def _texts(e, name):
     """(подпись под фото, строка для списка). Со скидкой показываем обе цены."""
     final, regular = e.get("finalPrice"), e.get("regularPrice")
     discount = (
@@ -264,6 +284,12 @@ def texts(e, name):
     return f"{name}\n💰 {price} В-баксов{rub(price)}", f"{name} — {price} В-баксов{rub(price)}"
 
 
+def texts(e, name):
+    cap, line = _texts(e, name)
+    cs, ls = out_info(e)
+    return cap + cs, line + ls
+
+
 def build_groups(entries):
     groups = {}
 
@@ -286,6 +312,7 @@ def build_groups(entries):
         price = e.get("finalPrice", e.get("regularPrice", "?"))
         if not e.get("bundle") and len(brs) > 1:
             # несколько предметов в одной покупке: каждый отдельно, цена за все
+            cs, ls = out_info(e)
             for n, it in enumerate(brs):
                 code, title, icon = item_category(it)
                 im = it.get("images") or {}
@@ -294,7 +321,7 @@ def build_groups(entries):
                 note = f"вместе с другими ({len(brs)} шт.), цена за все: {price} В-баксов{rub(price)}"
                 add(
                     code, title, icon, (it.get("set") or {}).get("value") or "", name,
-                    f"{name}\n🛍 Продаётся {note}", f"{name} — {note}", img,
+                    f"{name}\n🛍 Продаётся {note}{cs}", f"{name} — {note}{ls}", img,
                     num(price) if n == 0 else 0, key,
                 )
             continue
@@ -311,16 +338,23 @@ def build_groups(entries):
 # ---------- Что уже присылали ----------
 
 def load_state():
+    """{id: {"key", "name", "out"}} или None при первом запуске."""
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
-            return set(json.load(f).get("keys", []))
+            data = json.load(f)
     except (OSError, ValueError):
-        return None  # первый запуск
+        return None
+    if "items" in data:
+        return data["items"]
+    out = {}  # старый формат: просто список ключей, названий нет
+    for k in data.get("keys", []):
+        out[k.rsplit("|", 1)[0]] = {"key": k, "name": None, "out": None}
+    return out
 
 
-def save_state(keys):
+def save_state(items):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"keys": sorted(keys)}, f, ensure_ascii=False, indent=0)
+        json.dump({"items": items}, f, ensure_ascii=False, indent=0, sort_keys=True)
 
 
 # ---------- Отправка ----------
@@ -363,21 +397,59 @@ def send_album(items, tag):
     return ok
 
 
+def send_removed(names, unnamed):
+    """Сообщение(я) «ушло из магазина». True, если всё отправилось."""
+    lines = ["• " + n for n in names]
+    if unnamed:
+        lines.append(f"• и ещё {unnamed} шт. (без названия)")
+    ok, chunk = True, "🚪 Ушло из магазина #Ушло:\n"
+    for line in lines:
+        if len(chunk) + len(line) > 3500:
+            ok = send_text(chunk) and ok
+            chunk = "🚪 Ушло из магазина (продолжение) #Ушло:\n"
+        chunk += line + "\n"
+    return send_text(chunk) and ok
+
+
 def main():
     entries = get_json(SHOP_URL)["data"].get("entries", [])
     if not entries:
         send_text("Магазин Fortnite сегодня пуст или API вернул другой формат.")
         return
 
-    state = load_state()
-    current = {entry_key(e) for e in entries}
-    first_run = state is None or SEND_ALL
-    new_entries = entries if first_run else [e for e in entries if entry_key(e) not in state]
-    kept = (state or set()) & current  # то, что ещё в магазине и уже присылали
+    prev = load_state()
+    prev_items = prev or {}
+    meta = {}
+    for e in entries:
+        meta.setdefault(base_of(e), {"name": entry_name(e), "out": e.get("outDate")})
+    current = set(meta)
+    first_run = prev is None or SEND_ALL
+
+    if first_run:
+        new_entries = entries
+    else:
+        new_entries = [
+            e for e in entries if prev_items.get(base_of(e), {}).get("key") != entry_key(e)
+        ]
+
+    # что осталось в магазине и уже присылалось
+    new_state = {b: v for b, v in prev_items.items() if b in current}
+
+    # что ушло из магазина
+    if prev is not None:
+        gone = [b for b in prev_items if b not in current]
+        if len(prev_items) >= 10 and len(current) < len(prev_items) / 2:
+            print("Магазин резко уменьшился, похоже на сбой API: уход не отмечаем")
+            new_state.update({b: prev_items[b] for b in gone})
+        elif gone:
+            names = sorted(prev_items[b]["name"] for b in gone if prev_items[b].get("name"))
+            unnamed = sum(1 for b in gone if not prev_items[b].get("name"))
+            if not send_removed(names, unnamed):
+                new_state.update({b: prev_items[b] for b in gone})  # повторим позже
 
     if not new_entries:
         print("Нового в магазине нет")
-        save_state(kept)
+        save_state(new_state)
         return
 
     groups = build_groups(new_entries)
@@ -430,7 +502,11 @@ def main():
     )
 
     # запоминаем только то, что реально отправилось; остальное уйдёт в следующий раз
-    save_state(kept | sent_keys)
+    for k in sent_keys:
+        base = k.rsplit("|", 1)[0]
+        m = meta.get(base, {})
+        new_state[base] = {"key": k, "name": m.get("name") or base, "out": m.get("out")}
+    save_state(new_state)
 
 
 if __name__ == "__main__":
