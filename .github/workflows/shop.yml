@@ -2,8 +2,16 @@ name: Fortnite Shop Notifications
 
 on:
   workflow_dispatch:
+    inputs:
+      all:
+        description: "Прислать весь магазин заново (true), а не только новое"
+        required: false
+        default: "false"
   schedule:
-    - cron: "5 0 * * *"
+    - cron: "13 * * * *"
+
+permissions:
+  contents: write
 
 jobs:
   send-shop:
@@ -24,4 +32,13 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.CHAT_ID }}
+          RUB_PER_VBUCK: ${{ vars.RUB_PER_VBUCK }}
+          SEND_ALL: ${{ inputs.all }}
         run: python main.py
+
+      - name: Save seen items
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add seen.json
+          git diff --cached --quiet || (git commit -m "Update seen items" && git push)
