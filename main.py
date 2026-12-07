@@ -183,6 +183,12 @@ def send_text_plain(text):
     tg("sendMessage", text=text)
 
 
+def make_tag(title):
+    """Хэштег из названия раздела: «Загрузочные экраны» -> #Загрузочные_экраны."""
+    t = "".join(ch if ch.isalnum() else "_" for ch in title.replace("ё", "е").replace("Ё", "Е"))
+    return "#" + "_".join(p for p in t.split("_") if p)
+
+
 def send_text(text):
     tg("sendMessage", text=text)
 
@@ -301,11 +307,13 @@ def main():
 
     send_text(f"🛒 Магазин Fortnite: {len(entries)} предметов")
 
-    for code in sorted(groups, key=lambda c: CAT_ORDER.get(c, 99)):
+    order = sorted(groups, key=lambda c: CAT_ORDER.get(c, 99))
+    for code in order:
         g = groups[code]
+        tag = make_tag(g["title"])  # хэштег раздела: по нему работает навигация
         items = sorted(g["items"], key=lambda x: (x[0], x[1]))
-        send_text(f"{g['icon']} {g['title']} ({len(items)})")
-        photos = [(img, cap) for _, name, cap, img in items if img]
+        send_text(f"{g['icon']} {g['title']} ({len(items)}) {tag}")
+        photos = [(img, cap + f"\n{tag}") for _, name, cap, img in items if img]
         for img, cap in photos:
             try:
                 send_photo(img, cap, black=code in BLACK_BG)
@@ -316,20 +324,23 @@ def main():
             "• " + cap.replace("\n", " · ") for _, name, cap, img in items if not img
         ]
         if no_image:
-            send_text("Без картинки:\n" + "\n".join(no_image)[:3800])
+            send_text(f"Без картинки {tag}:\n" + "\n".join(no_image)[:3800])
         send_text(
             f"💰 {g['title']}: {g['count']} шт., "
-            f"цена всех вместе — {fmt(g['total'])} В-баксов"
+            f"цена всех вместе — {fmt(g['total'])} В-баксов {tag}"
         )
 
-    order = sorted(groups, key=lambda c: CAT_ORDER.get(c, 99))
+    # Меню в самом конце: открываешь чат и сразу видишь его внизу.
+    # Нажатие на хэштег показывает только этот раздел.
+    grand = sum(groups[c]["total"] for c in order)
     lines = [
-        f"{groups[c]['icon']} {groups[c]['title']}: {fmt(groups[c]['total'])}"
+        f"{groups[c]['icon']} {make_tag(groups[c]['title'])} — "
+        f"{groups[c]['count']} шт., {fmt(groups[c]['total'])} В-баксов"
         for c in order
     ]
-    grand = sum(groups[c]["total"] for c in order)
     send_text(
-        "📊 Итого по группам (В-баксы):\n" + "\n".join(lines)
+        "🧭 МЕНЮ. Нажми на раздел, чтобы увидеть только его:\n\n"
+        + "\n".join(lines)
         + f"\n\n🛒 Весь магазин: {fmt(grand)} В-баксов"
     )
 
